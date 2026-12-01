@@ -36309,6 +36309,8 @@ const octokit = getOctokit(token)
 const searchString = getInput('searchString').trim()
 const mergeIn = getInput('mergeIn').trim()
 const mergePull = getInput('mergePull').trim().toLowerCase() === 'true'
+const owner = github_context.payload?.repository?.owner?.login || github_context.repo.owner
+const repo = github_context.payload?.repository?.name || github_context.repo.repo
 
 async function main() {
   try {
@@ -36344,9 +36346,6 @@ async function main() {
 main()
 
 async function getPullRequest() {
-  const owner = github_context.payload?.repository?.owner?.login || github_context.repo.owner
-  const repo = github_context.payload?.repository?.name || github_context.repo.repo
-
   const searchResult = await octokit.graphql(
     `
       query targetPullRequest($queryString: String!) {
@@ -36394,36 +36393,42 @@ async function getPullRequest() {
 }
 
 async function mergeBranch(pullRequest) {
-  return octokit.graphql(
-    `
-      mutation mergeBranch($base: String!, $commitMessage: String!, $head: String!, $repositoryId: ID!){
-        mergeBranch(input: { base: $base, commitMessage: $commitMessage, head: $head, repositoryId: $repositoryId }) {
-          clientMutationId
+  const merge = () =>
+    octokit.graphql(
+      `
+        mutation mergeBranch($base: String!, $commitMessage: String!, $head: String!, $repositoryId: ID!){
+          mergeBranch(input: { base: $base, commitMessage: $commitMessage, head: $head, repositoryId: $repositoryId }) {
+            clientMutationId
+          }
         }
+      `,
+      {
+        base: mergeIn,
+        commitMessage: `Merging ${pullRequest.headRef.name} in ${mergeIn}`,
+        head: pullRequest.headRef.name,
+        repositoryId: pullRequest.repository.id
       }
-    `,
-    {
-      base: mergeIn,
-      commitMessage: `Merging ${pullRequest.headRef.name} in ${mergeIn}`,
-      head: pullRequest.headRef.name,
-      repositoryId: pullRequest.repository.id
-    }
-  )
+    )
+
+  return retryOnServerError(merge, () => isBranchMerged(pullRequest.headRef.name))
 }
 
 async function mergePullRequest(pullRequest) {
-  await octokit.graphql(
-    `
-      mutation mergePullRequest($pullRequestId: ID!){
-        mergePullRequest(input: { pullRequestId: $pullRequestId }) {
-          clientMutationId
+  const merge = () =>
+    octokit.graphql(
+      `
+        mutation mergePullRequest($pullRequestId: ID!){
+          mergePullRequest(input: { pullRequestId: $pullRequestId }) {
+            clientMutationId
+          }
         }
+      `,
+      {
+        pullRequestId: pullRequest.id
       }
-    `,
-    {
-      pullRequestId: pullRequest.id
-    }
-  )
+    )
+
+  await retryOnServerError(merge, () => isPullRequestMerged(pullRequest.id))
 
   return octokit.graphql(
     `
@@ -36437,6 +36442,54 @@ async function mergePullRequest(pullRequest) {
       refId: pullRequest.headRef.id
     }
   )
+}
+
+// GitHub answers 502 when a call lasts more than 10 seconds, sometimes after the merge went through.
+async function retryOnServerError(merge, isMerged) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await merge()
+    } catch (error) {
+      if (!(error.status >= 500) || attempt === 3) throw error
+      warning(`GitHub answered ${error.status} on attempt ${attempt}, checking whether the merge went through`)
+      await sleep(5000)
+      if (await isMerged()) return
+    }
+  }
+}
+
+async function isPullRequestMerged(pullRequestId) {
+  const { node } = await octokit.graphql(
+    `
+      query pullRequestMerged($pullRequestId: ID!) {
+        node(id: $pullRequestId) {
+          ... on PullRequest {
+            merged
+          }
+        }
+      }
+    `,
+    { pullRequestId }
+  )
+  return node.merged
+}
+
+async function isBranchMerged(head) {
+  const { repository } = await octokit.graphql(
+    `
+      query branchMerged($owner: String!, $repo: String!, $base: String!, $head: String!) {
+        repository(owner: $owner, name: $repo) {
+          ref(qualifiedName: $base) {
+            compare(headRef: $head) {
+              aheadBy
+            }
+          }
+        }
+      }
+    `,
+    { owner, repo, base: mergeIn, head }
+  )
+  return repository.ref.compare.aheadBy === 0
 }
 
 function sleep(ms) {
