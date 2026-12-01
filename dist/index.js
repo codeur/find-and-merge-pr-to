@@ -36499,7 +36499,9 @@ function cloneBranches(...branches) {
   git('config', 'http.extraheader', `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`)
   git('config', 'remote.origin.promisor', 'true')
   git('config', 'remote.origin.partialclonefilter', 'blob:none')
+  const start = Date.now()
   git.fetch(...branches)
+  info(`Fetched ${branches.join(' and ')} in ${Date.now() - start} ms`)
   return git
 }
 
@@ -36514,9 +36516,11 @@ function mergeCommit(git, base, head, message) {
   return git('commit-tree', tree, '-p', `origin/${base}`, '-p', `origin/${head}`, '-m', message)
 }
 
+// The time of the push measures GitHub's update of the branch, which took up to 9 s in facture on 2026-12-01.
 function push(git, commit, branch) {
+  const start = Date.now()
   git('push', 'origin', `${commit}:refs/heads/${branch}`)
-  info(`Pushed ${commit} to ${branch}`)
+  info(`Pushed ${commit} to ${branch} in ${Date.now() - start} ms`)
 }
 
 function isAncestor(git, commit, of) {
